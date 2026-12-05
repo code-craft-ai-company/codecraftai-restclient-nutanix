@@ -23,6 +23,9 @@ from ccai.restclient.nutanix.aspectsnutanix import (
 from ccai.restclient.nutanix.apigroups.groupsupport import iter_list_entities
 from ccai.restclient.nutanix.model.nutanixcategory import NutanixCategory
 from ccai.restclient.nutanix.model.nutanixproject import NutanixProject
+from ccai.restclient.nutanix.specs.nutanixspecs import (
+    flag_categories_mapping
+)
 
 
 class ProjectsGroup(RestApiGroup):
@@ -115,7 +118,8 @@ class CategoriesGroup(RestApiGroup):
 
             The neutral ``List[Dict[str, str]]`` shape (single-key dicts) is
             translated into the Prism ``categories_mapping`` shape
-            (``key -> [value]``) and PUT onto the entity's metadata.
+            (``key -> [value]``) and PUT onto the entity's metadata with
+            ``use_categories_mapping: True`` so Prism applies it.
 
             :param entity_type: The Prism entity kind (``vms``, ``subnets``).
             :param entity_uuid: The entity uuid.
@@ -145,6 +149,7 @@ class CategoriesGroup(RestApiGroup):
         spec = current.get("spec", {})
         metadata = current.get("metadata", {})
         metadata["categories_mapping"] = mapping
+        flag_categories_mapping(metadata=metadata)
 
         payload: Dict[str, Any] = {
             "spec": spec,

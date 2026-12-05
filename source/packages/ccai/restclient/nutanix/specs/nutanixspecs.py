@@ -15,6 +15,26 @@ __credits__ = []
 from typing import Any, Dict, List, Optional
 
 
+def flag_categories_mapping(*, metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """
+        Make Prism Central honour a ``categories_mapping`` in ``metadata``.
+
+        Prism Central v3 applies ``metadata.categories_mapping`` (``key ->
+        [values]``) only when ``metadata.use_categories_mapping`` is
+        ``True``; otherwise it uses the single-valued legacy ``categories``
+        map.  Every metadata block this client sends with a
+        ``categories_mapping`` goes through this helper.
+
+        :param metadata: The metadata dict about to be sent; updated in place.
+
+        :returns: ``metadata``.
+    """
+    if "categories_mapping" in metadata:
+        metadata["use_categories_mapping"] = True
+    rtnval = metadata
+    return rtnval
+
+
 class SubnetSpec:
     """
         Intent spec for creating a Prism Central subnet.
@@ -255,17 +275,80 @@ class VmSpec:
         self.power_state: str = power_state
         return
 
+    def to_metadata(self) -> Dict[str, Any]:
+        """
+            Render the Prism Central VM ``metadata`` block.
+
+            The category map is sent as ``categories_mapping`` together with
+            ``use_categories_mapping: True`` so Prism applies it.
+
+            :returns: The ``metadata`` dict.
+        """
+        metadata: Dict[str, Any] = {"kind": "vm"}
+        if len(self.categories) > 0:
+            metadata["categories_mapping"] = {
+                key: [value] for key, value in self.categories.items()
+            }
+        rtnval = flag_categories_mapping(metadata=metadata)
+        return rtnval
+
+    def to_nic_list(self) -> List[Dict[str, Any]]:
+        """
+            Render the Prism ``nic_list`` for :attr:`subnet_uuids`.
+
+            :returns: One NIC descriptor per subnet uuid.
+        """
+        rtnval: List[Dict[str, Any]] = []
+        for subnet_uuid in self.subnet_uuids:
+            rtnval.append({
+                "subnet_reference": {"kind": "subnet", "uuid": subnet_uuid},
+            })
+        return rtnval
+
+    def to_clone_payload(self) -> Dict[str, Any]:
+        """
+            Render the Prism Central v3 ``POST /vms/{uuid}/clone`` body.
+
+            The v3 clone input is ``{"metadata": {...}, "override_spec":
+            {...}}``.  ``override_spec`` carries the name, CPU and memory
+            overrides, the cloud-init guest customisation when set and the
+            NIC list when :attr:`subnet_uuids` is not empty (an empty list
+            would strip the source VM's NICs, so it is not sent).  The
+            category map goes into ``metadata`` (see :meth:`to_metadata`).
+            ``cluster_uuid``, ``disk_list``, ``boot_image_uuid`` and
+            ``power_state`` are not clone overrides and are not sent.
+
+            :returns: The clone request body dict.
+        """
+        override_spec: Dict[str, Any] = {
+            "name": self.name,
+            "num_sockets": self.num_vcpus,
+            "num_vcpus_per_socket": self.num_cores_per_vcpu,
+            "memory_size_mib": self.memory_mib,
+        }
+
+        nic_list = self.to_nic_list()
+        if len(nic_list) > 0:
+            override_spec["nic_list"] = nic_list
+
+        if self.cloud_init_user_data is not None:
+            override_spec["guest_customization"] = {
+                "cloud_init": {"user_data": self.cloud_init_user_data},
+            }
+
+        rtnval: Dict[str, Any] = {
+            "metadata": self.to_metadata(),
+            "override_spec": override_spec,
+        }
+        return rtnval
+
     def to_payload(self) -> Dict[str, Any]:
         """
             Render the Prism Central intent-spec payload.
 
             :returns: The ``POST /vms`` request body dict.
         """
-        nic_list: List[Dict[str, Any]] = []
-        for subnet_uuid in self.subnet_uuids:
-            nic_list.append({
-                "subnet_reference": {"kind": "subnet", "uuid": subnet_uuid},
-            })
+        nic_list = self.to_nic_list()
 
         disk_list: List[Dict[str, Any]] = list(self.disk_list)
         if self.boot_image_uuid is not None:
@@ -290,11 +373,7 @@ class VmSpec:
                 "cloud_init": {"user_data": self.cloud_init_user_data},
             }
 
-        metadata: Dict[str, Any] = {"kind": "vm"}
-        if len(self.categories) > 0:
-            metadata["categories_mapping"] = {
-                key: [value] for key, value in self.categories.items()
-            }
+        metadata = self.to_metadata()
 
         rtnval: Dict[str, Any] = {
             "spec": {

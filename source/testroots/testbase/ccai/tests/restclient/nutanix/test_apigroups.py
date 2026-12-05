@@ -281,7 +281,7 @@ def test_vms_clone_posts_to_clone_action() -> None:
     assert handle.task_id() == "task-clone"
     history = mock.request_history
     body = history[0].json()
-    guest = body["spec_list"][0]["guest_customization"]
+    guest = body["override_spec"]["guest_customization"]
     assert guest["cloud_init"]["user_data"] == "dXNlci1kYXRh"
     return
 
