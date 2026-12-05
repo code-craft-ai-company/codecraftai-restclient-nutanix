@@ -81,9 +81,8 @@ class NutanixClient(RestClientBase):
         decorators are used.
     """
 
-    VERIFY_CERTIFICATE = False
-
     def __init__(self, *, credential: Any,
+                 verify_certificate: Optional[bool] = None,
                  aspects: AspectsNutanix = DEFAULT_NUTANIX_ASPECTS) -> None:
         """
             Initialize the Nutanix Prism Central REST client.
@@ -91,6 +90,10 @@ class NutanixClient(RestClientBase):
             :param credential: A ``NutanixPrismCredential`` (or a
                 duck-typed object exposing ``username``, ``password`` and
                 ``endpoint``).
+            :param verify_certificate: TLS certificate verification.
+                ``None`` (the default) keeps the secure base default
+                (verify).  Pass ``False`` explicitly only for a lab Prism
+                Central with a self-signed certificate.
             :param aspects: Default :class:`AspectsNutanix` applied when a
                 call omits an explicit aspects argument.
 
@@ -126,7 +129,9 @@ class NutanixClient(RestClientBase):
         port = split.port if split.port is not None else 9440
 
         super().__init__(host=host, credential=credential, port=port,
-                         scheme=scheme, aspects=aspects)
+                         scheme=scheme,
+                         verify_certificate=verify_certificate,
+                         aspects=aspects)
 
         self._username: str = username
         self._password: str = password
@@ -552,14 +557,18 @@ class NutanixClient(RestClientBase):
             Build a task handle for an entity whose creation was skipped.
 
             Idempotent create paths (read-before-create) return this so the
-            caller still receives a uniform :class:`NutanixTaskHandle`; the
-            handle's task uuid is the entity uuid itself.
+            caller still receives a uniform :class:`NutanixTaskHandle`.  No
+            Prism task exists, so the handle is pre-completed: it never
+            polls ``/tasks``, :meth:`NutanixTaskHandle.wait` succeeds at
+            once and :meth:`NutanixTaskHandle.result_entity_uuid` returns
+            ``entity_uuid``.  Its ``task_id()`` is the entity uuid itself.
 
             :param entity_uuid: The pre-existing entity uuid.
 
-            :returns: A :class:`NutanixTaskHandle`.
+            :returns: A pre-completed :class:`NutanixTaskHandle`.
         """
-        rtnval = NutanixTaskHandle(task_uuid=entity_uuid, client=self)
+        rtnval = NutanixTaskHandle.completed(entity_uuid=entity_uuid,
+                                             client=self)
         return rtnval
 
     # ------------------------------------------------------------------

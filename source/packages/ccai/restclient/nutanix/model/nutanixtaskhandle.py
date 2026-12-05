@@ -61,7 +61,33 @@ class NutanixTaskHandle:
         self._task_uuid: str = task_uuid
         self._client: "NutanixClient" = client
         self._last_observed_state: Optional[TaskState] = None
+        self._completed_entity_uuid: Optional[str] = None
         return
+
+    @classmethod
+    def completed(cls, *, entity_uuid: str,
+                  client: "NutanixClient") -> "NutanixTaskHandle":
+        """
+            Build a handle for a write that was skipped because the entity
+            was already in the requested shape.
+
+            No Prism task exists behind such a handle, so it never polls
+            ``/tasks``: :meth:`is_done` is ``True``, :meth:`wait` returns a
+            ``SUCCEEDED`` :class:`TaskResult` without any HTTP call and
+            :meth:`result_entity_uuid` returns ``entity_uuid``.
+            :meth:`task_id` returns ``entity_uuid`` as well so the handle
+            stays uniform with task-backed handles.
+
+            :param entity_uuid: The uuid of the entity the skipped write
+                would have acted upon.
+            :param client: The owning :class:`NutanixClient`.
+
+            :returns: A pre-completed :class:`NutanixTaskHandle`.
+        """
+        rtnval = cls(task_uuid=entity_uuid, client=client)
+        rtnval._completed_entity_uuid = entity_uuid
+        rtnval._last_observed_state = TaskState.SUCCEEDED
+        return rtnval
 
     def task_id(self) -> str:
         """
@@ -100,6 +126,11 @@ class NutanixTaskHandle:
                 elapses; :class:`NutanixTaskFailedError` when the task ends
                 in a failed state.
         """
+        if self._completed_entity_uuid is not None:
+            rtnval = TaskResult(task_id=self._task_uuid,
+                                state=TaskState.SUCCEEDED, progress=100)
+            return rtnval
+
         interval = aspects.completion_interval
         timeout = aspects.completion_timeout
 
@@ -187,12 +218,17 @@ class NutanixTaskHandle:
             :param aspects: Behaviour control for the poll.
 
             :returns: The entity uuid, or ``None`` when the task referenced
-                no entities.
+                no entities.  A pre-completed handle (see :meth:`completed`)
+                returns the entity uuid it wraps without any HTTP call.
         """
+        if self._completed_entity_uuid is not None:
+            rtnval: Optional[str] = self._completed_entity_uuid
+            return rtnval
+
         self.wait(aspects=aspects)
         status = self._client.tasks.get(task_uuid=self._task_uuid,
                                          aspects=aspects)
-        rtnval: Optional[str] = None
+        rtnval = None
         if len(status.entity_uuids) > 0:
             rtnval = status.entity_uuids[0]
         return rtnval

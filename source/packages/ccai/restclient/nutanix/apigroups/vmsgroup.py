@@ -26,7 +26,100 @@ from ccai.restclient.nutanix.aspectsnutanix import (
 from ccai.restclient.nutanix.apigroups.groupsupport import iter_list_entities
 from ccai.restclient.nutanix.model.nutanixvm import NutanixVm
 from ccai.restclient.nutanix.model.nutanixtaskhandle import NutanixTaskHandle
-from ccai.restclient.nutanix.specs.nutanixspecs import VmSpec
+from ccai.restclient.nutanix.specs.nutanixspecs import (
+    VmSpec, flag_categories_mapping
+)
+
+
+def is_subset_of(*, subset: Any, container: Any) -> bool:
+    """
+        Report whether ``subset`` is contained in ``container``.
+
+        Dicts match when every key of ``subset`` is present in ``container``
+        with a recursively matching value; any other value must be equal.
+        Prism enriches the entries it stores (``uuid``, ``mac_address``,
+        ``device_properties`` ...), so a caller descriptor is compared as a
+        subset of the stored entry rather than for equality.
+
+        :param subset: The caller-supplied descriptor (or sub-value).
+        :param container: The stored entry (or sub-value).
+
+        :returns: ``True`` when ``subset`` is contained in ``container``.
+    """
+    rtnval = False
+    if isinstance(subset, dict):
+        if isinstance(container, dict):
+            rtnval = True
+            for key, value in subset.items():
+                if key not in container:
+                    rtnval = False
+                    break
+                if not is_subset_of(subset=value, container=container[key]):
+                    rtnval = False
+                    break
+    else:
+        rtnval = subset == container
+    return rtnval
+
+
+def nic_already_attached(*, existing: Dict[str, Any],
+                         wanted: Dict[str, Any]) -> bool:
+    """
+        Report whether the NIC descriptor ``wanted`` is already attached as
+        the stored NIC entry ``existing``.
+
+        A NIC is already attached when every key/value of ``wanted`` is
+        contained in the stored entry (subset match, see
+        :func:`is_subset_of`).  To attach a second NIC on the same subnet,
+        give the new NIC a distinguishing field such as ``mac_address``.
+
+        :param existing: A NIC entry read back from Prism.
+        :param wanted: The caller's NIC descriptor.
+
+        :returns: ``True`` when the NIC is already attached.
+    """
+    rtnval = is_subset_of(subset=wanted, container=existing)
+    return rtnval
+
+
+def disk_already_attached(*, existing: Dict[str, Any],
+                          wanted: Dict[str, Any]) -> bool:
+    """
+        Report whether the disk descriptor ``wanted`` is already attached as
+        the stored disk entry ``existing``.
+
+        Disks are matched by identity, because two disks with the same size
+        and type are legitimately distinct.  ``wanted`` identifies a disk
+        through its ``uuid`` or through
+        ``device_properties.disk_address`` with a ``device_index`` (and
+        ``adapter_type`` when given).  A descriptor equal to the stored entry
+        also counts as attached.  A descriptor with no identity key is never
+        considered attached, so each attach adds a disk.
+
+        :param existing: A disk entry read back from Prism.
+        :param wanted: The caller's disk descriptor.
+
+        :returns: ``True`` when the disk is already attached.
+    """
+    rtnval = False
+    wanted_uuid = wanted.get("uuid", None)
+    wanted_properties = wanted.get("device_properties", None)
+    wanted_address = None
+    if isinstance(wanted_properties, dict):
+        wanted_address = wanted_properties.get("disk_address", None)
+
+    if wanted == existing:
+        rtnval = True
+    elif wanted_uuid is not None:
+        rtnval = existing.get("uuid", None) == wanted_uuid
+    elif isinstance(wanted_address, dict) and "device_index" in wanted_address:
+        existing_properties = existing.get("device_properties", None)
+        existing_address = None
+        if isinstance(existing_properties, dict):
+            existing_address = existing_properties.get("disk_address", None)
+        rtnval = is_subset_of(subset=wanted_address,
+                              container=existing_address)
+    return rtnval
 
 
 class VmsGroup(RestApiGroup):
@@ -121,6 +214,9 @@ class VmsGroup(RestApiGroup):
         """
             Clone an existing VM, overriding name and hardware via ``spec``.
 
+            Sends the Prism Central v3 clone body built by
+            :meth:`VmSpec.to_clone_payload`.
+
             :param source_vm_uuid: The uuid of the VM to clone.
             :param spec: The :class:`VmSpec` carrying the clone overrides.
             :param aspects: Behaviour control for the call.
@@ -130,18 +226,8 @@ class VmsGroup(RestApiGroup):
         if source_vm_uuid is None or len(source_vm_uuid) == 0:
             raise SemanticError("clone requires a non-empty source_vm_uuid.")
 
-        clone_payload: Dict[str, Any] = {
-            "spec_list": [{
-                "name": spec.name,
-                "num_sockets": spec.num_vcpus,
-                "num_vcpus_per_socket": spec.num_cores_per_vcpu,
-                "memory_size_mib": spec.memory_mib,
-            }],
-        }
-        if spec.cloud_init_user_data is not None:
-            clone_payload["spec_list"][0]["guest_customization"] = {
-                "cloud_init": {"user_data": spec.cloud_init_user_data},
-            }
+        # Prism Central v3 clone input: {"metadata", "override_spec"}.
+        clone_payload = spec.to_clone_payload()
 
         rtnval = self.client.post_action(entity="vms",
                                          entity_uuid=source_vm_uuid,
@@ -168,7 +254,7 @@ class VmsGroup(RestApiGroup):
         payload = spec.to_payload()
         metadata = copy.deepcopy(current.get("metadata", {}))
         metadata.update(payload.get("metadata", {}))
-        payload["metadata"] = metadata
+        payload["metadata"] = flag_categories_mapping(metadata=metadata)
         rtnval = self.client.put_intent(entity="vms", entity_uuid=vm_uuid,
                                         payload=payload, action="update vm",
                                         aspects=aspects)
@@ -223,15 +309,28 @@ class VmsGroup(RestApiGroup):
                 aspects: AspectsNutanix = DEFAULT_NUTANIX_ASPECTS
                 ) -> NutanixTaskHandle:
         """
-            Restart a VM by re-asserting the ``ON`` power state.
+            Restart a VM by powering it off and then on again.
+
+            Prism Central v3 is declarative: PUTting an ``ON`` intent onto a
+            VM that is already ``ON`` requests no change.  The restart is
+            therefore two intent transitions: ``OFF`` (waited on with the
+            completion interval/timeout of ``aspects``) followed by ``ON``.
+            The ``OFF`` transition is a hard power-off.  A VM that is
+            already ``OFF`` is only powered on.
 
             :param vm_uuid: The VM uuid.
-            :param aspects: Behaviour control for the call.
+            :param aspects: Behaviour control for the calls and for the
+                wait on the power-off task.
 
-            :returns: A :class:`NutanixTaskHandle`.
+            :returns: The :class:`NutanixTaskHandle` of the power-on.
         """
+        off_handle = self._set_power_state(vm_uuid=vm_uuid,
+                                           power_state="OFF",
+                                           aspects=aspects)
+        off_handle.wait(aspects=aspects)
+
         rtnval = self._set_power_state(vm_uuid=vm_uuid, power_state="ON",
-                                       aspects=aspects, force=True)
+                                       aspects=aspects)
         return rtnval
 
     def attach_disk(self, *, vm_uuid: str, disk: Dict[str, Any],
@@ -240,8 +339,13 @@ class VmsGroup(RestApiGroup):
         """
             Attach a disk to a VM by appending it to the disk list.
 
-            Idempotent: re-attaching an identical disk descriptor is a
-            no-op that returns an already-completed handle.
+            Idempotent by identity: when ``disk`` names a disk that is
+            already attached (by ``uuid``, by
+            ``device_properties.disk_address`` with a ``device_index``, or as
+            an identical descriptor) the call is a no-op that returns an
+            already-completed handle.  A descriptor without an identity key
+            always adds a disk, so two disks of the same size can be
+            attached.  See :func:`disk_already_attached`.
 
             :param vm_uuid: The VM uuid.
             :param disk: The Prism disk descriptor to append.
@@ -252,6 +356,7 @@ class VmsGroup(RestApiGroup):
         rtnval = self._mutate_resource_list(vm_uuid=vm_uuid,
                                             list_field="disk_list",
                                             add_item=disk,
+                                            add_match=disk_already_attached,
                                             remove_predicate=None,
                                             action="attach disk",
                                             aspects=aspects)
@@ -286,7 +391,12 @@ class VmsGroup(RestApiGroup):
         """
             Attach a NIC to a VM by appending it to the NIC list.
 
-            Idempotent: re-attaching an identical NIC descriptor is a no-op.
+            Idempotent: when every key/value of ``nic`` is already present
+            in an attached NIC (which Prism enriches with ``uuid``,
+            ``mac_address`` ...) the call is a no-op that returns an
+            already-completed handle.  To add a second NIC on the same
+            subnet, give it a distinguishing field such as ``mac_address``.
+            See :func:`nic_already_attached`.
 
             :param vm_uuid: The VM uuid.
             :param nic: The Prism NIC descriptor to append.
@@ -297,6 +407,7 @@ class VmsGroup(RestApiGroup):
         rtnval = self._mutate_resource_list(vm_uuid=vm_uuid,
                                             list_field="nic_list",
                                             add_item=nic,
+                                            add_match=nic_already_attached,
                                             remove_predicate=None,
                                             action="attach nic",
                                             aspects=aspects)
@@ -363,13 +474,18 @@ class VmsGroup(RestApiGroup):
                               add_item: Optional[Dict[str, Any]],
                               remove_predicate: Optional[Any],
                               action: str,
-                              aspects: AspectsNutanix) -> NutanixTaskHandle:
+                              aspects: AspectsNutanix,
+                              add_match: Optional[Any] = None
+                              ) -> NutanixTaskHandle:
         """
             Add to or remove from a VM ``resources`` list field, then PUT.
 
             :param vm_uuid: The VM uuid.
             :param list_field: ``disk_list`` or ``nic_list``.
             :param add_item: A descriptor to append, or ``None``.
+            :param add_match: A callable ``(existing=, wanted=) -> bool``
+                deciding whether ``add_item`` is already present; ``None``
+                means dict equality.
             :param remove_predicate: A callable selecting items to remove,
                 or ``None``.
             :param action: A short description for error messages.
@@ -389,7 +505,10 @@ class VmsGroup(RestApiGroup):
         if add_item is not None:
             already_present = False
             for item in items:
-                if item == add_item:
+                if add_match is None:
+                    if item == add_item:
+                        already_present = True
+                elif add_match(existing=item, wanted=add_item) is True:
                     already_present = True
             if already_present is True:
                 rtnval = client.completed_handle_for_entity(
@@ -425,7 +544,9 @@ class VmsGroup(RestApiGroup):
             Build a PUT-ready intent payload from a fetched VM entity.
 
             Prism PUT requires the ``spec`` plus a ``metadata`` carrying the
-            current ``spec_version``; the ``status`` block is dropped.
+            current ``spec_version``; the ``status`` block is dropped.  A
+            ``categories_mapping`` in the metadata is sent with
+            ``use_categories_mapping: True``.
 
             :param current: The fetched VM entity dict.
 
@@ -436,6 +557,7 @@ class VmsGroup(RestApiGroup):
             spec["resources"] = {}
 
         metadata = copy.deepcopy(current.get("metadata", {}))
+        flag_categories_mapping(metadata=metadata)
 
         rtnval: Dict[str, Any] = {
             "spec": spec,
